@@ -870,6 +870,12 @@ app.post('/api/:endpoint', (req, res) => {
   proxyReq.end();
 });
 
+// ── ASSISTENTE PESSOAL NO WHATSAPP (assistente.js) ─────────
+require('./assistente').criarAssistente({
+  app, loadConfig, authCheck, fetchTodasVendas, valVenda, ativas, ativasMeta,
+  normalizarCfgMes, ehAdministrativo, diasUteisRestantes, CONFIG_SECRET,
+});
+
 app.get('/', (req, res) => res.json({ service: 'Amora Fashion Proxy + WhatsApp', status: 'ok', version: '3.0' }));
 
 app.listen(PORT, () => console.log(`Amora Fashion servidor rodando na porta ${PORT}`));
