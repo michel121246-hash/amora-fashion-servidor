@@ -318,6 +318,46 @@ Regras do painel (já aplicadas nas ferramentas; explique se ele perguntar):
     });
   }
 
+  // ── Áudio: transcrição (OpenAI, chave OPENAI_API_KEY no Railway) ──
+  // 1º pede para a própria UaZAPI baixar e transcrever; se ela não devolver o texto,
+  // baixa o áudio pelo link e manda direto para a OpenAI.
+  async function transcrever(msg) {
+    const chave = (process.env.OPENAI_API_KEY || '').trim();
+    if (!chave) throw new Error('sem chave');
+    const { url, token } = cfgAssist();
+    const base = new URL(url.startsWith('http') ? url : 'https://' + url);
+    let link = '', ultimo = '';
+    for (const id of [...new Set([msg.id, msg.idCompleto].filter(Boolean))]) {
+      try {
+        const r = await fetch(new URL('/message/download', base), {
+          method: 'POST', headers: { 'Content-Type': 'application/json', token },
+          body: JSON.stringify({ id, transcribe: true, openai_apikey: chave, return_link: true, generate_mp3: true }),
+          signal: AbortSignal.timeout(90000),
+        });
+        const j = await r.json().catch(() => ({}));
+        const t = j.transcription || j.transcricao || j.text;
+        if (typeof t === 'string' && t.trim()) return t.trim();
+        link = link || j.fileURL || j.fileUrl || j.url || '';
+        ultimo = 'download ' + r.status + ' ' + JSON.stringify(j).slice(0, 120);
+      } catch (e) { ultimo = e.message; }
+    }
+    if (!link) throw new Error('não consegui baixar o áudio (' + ultimo + ')');
+    const audio = await fetch(link, { signal: AbortSignal.timeout(60000) });
+    if (!audio.ok) throw new Error('baixar áudio: ' + audio.status);
+    const bytes = Buffer.from(await audio.arrayBuffer());
+    const mp3 = /mp3|mpeg/i.test(audio.headers.get('content-type') || '') || /\.mp3/i.test(link);
+    const form = new FormData();
+    form.append('file', new Blob([bytes]), mp3 ? 'audio.mp3' : 'audio.ogg');
+    form.append('model', process.env.ASSIST_TRANSCRICAO_MODELO || 'gpt-4o-mini-transcribe');
+    form.append('language', 'pt');
+    const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + chave }, body: form, signal: AbortSignal.timeout(90000),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.text) throw new Error('OpenAI ' + r.status + ': ' + (j.error?.message || '').slice(0, 120));
+    return j.text.trim();
+  }
+
   // ── Recebimento (webhook da UaZAPI) ──
   const vistos = new Set();
   const filas = {};
@@ -330,6 +370,8 @@ Regras do painel (já aplicadas nas ferramentas; explique se ele perguntar):
     let texto = m.text || m.content?.text || (typeof m.content === 'string' ? m.content : '') || m.body || m.conversation || m.message?.conversation || m.message?.extendedTextMessage?.text || '';
     return {
       id: m.messageid || m.id || m.key?.id || '',
+      idCompleto: String(m.id || ''),
+      audio: /audio|ptt|voice/i.test(String(m.messageType || '') + ' ' + String(m.mediaType || '') + ' ' + String(m.type || '')) || !!m.message?.audioMessage,
       chat, texto: String(texto || '').trim(),
       tipo: String(m.messageType || m.type || ''),
       deMim: !!(m.fromMe || m.key?.fromMe), pelaApi: !!m.wasSentByApi,
@@ -348,7 +390,19 @@ Regras do painel (já aplicadas nas ferramentas; explique se ele perguntar):
     const { autorizados } = cfgAssist();
     if (!autorizados.includes(chave)) { log('ignorada', 'mensagem de número não autorizado (final ' + chave.slice(-4) + ')'); return; }
     filas[chave] = (filas[chave] || Promise.resolve()).then(async () => {
-      if (!msg.texto) { await enviar(msg.chat, 'Por enquanto eu só entendo mensagens de texto. ✍️').catch(() => {}); return; }
+      if (!msg.texto && msg.audio) {
+        try {
+          msg.texto = await transcrever(msg);
+          log('áudio', 'transcrito: ' + msg.texto);
+        } catch (e) {
+          log('erro', 'áudio: ' + e.message);
+          const aviso = e.message === 'sem chave' ? 'Ainda não estou configurado para ouvir áudio. Por enquanto, me manda por texto? ✍️' : 'Não consegui ouvir esse áudio 😕 Pode mandar de novo ou escrever?';
+          await enviar(msg.chat, aviso).catch(() => {}); return;
+        }
+        if (!msg.texto) { await enviar(msg.chat, 'O áudio veio sem fala que eu conseguisse entender. Pode repetir?').catch(() => {}); return; }
+        msg.texto = '[mensagem de áudio, transcrita automaticamente: pode ter pequenos erros nos nomes] ' + msg.texto;
+      }
+      if (!msg.texto) { await enviar(msg.chat, 'Eu entendo texto e áudio. Esse tipo de mensagem eu ainda não consigo ler. ✍️').catch(() => {}); return; }
       log('pergunta', msg.texto);
       let pronto = false;
       const aviso = setTimeout(() => { if (!pronto) enviar(msg.chat, 'Consultando o sistema… ⏳').catch(() => {}); }, 8000);
